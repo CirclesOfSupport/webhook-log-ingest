@@ -1,8 +1,11 @@
 """
 textit_webhook_failures.py
 
-Pulls TextIt's UI webhook HTTP log (textit.com/httplog/webhooks/) -- the ONLY
-source of webhook status codes + elapsed times. The API does not expose it
+Pulls TextIt's UI webhook log (textit.com/flow/webhooks/) -- the ONLY
+source of webhook status codes + elapsed times. From 2026-12-02 TextIt keeps
+webhook calls in a new store: each call is keyed by a UUID v7 (no integer id),
+the list is paged by ?after=<uuid of the last row>, and calls expire after 7
+days. The old /httplog/webhooks/ list is gone (404 for everyone). The API does not expose it
 (TESTED 2026-07-11: the workspace advertises 24 endpoints; http_logs and
 webhook_events both 404). So we page the authenticated HTML console and parse it.
 
@@ -21,14 +24,15 @@ Run modes are unchanged from the local version -- --ingest, --backfill, --dry-ru
 is invoked by main.py, which supplies the incremental-ingest arguments.
 """
 from __future__ import annotations
-import argparse, csv, os, re, sys, time
+import argparse, csv, os, re, sys, time, uuid
 from datetime import datetime, timedelta, timezone
+from urllib.parse import urlparse, parse_qs
 
 import requests
 from bs4 import BeautifulSoup
 
 BASE = os.getenv("TEXTIT_BASE_URL", "https://textit.com").rstrip("/")
-LOG_PATH = "/httplog/webhooks/"
+LOG_PATH = "/flow/webhooks/"
 
 
 def parse_args():
@@ -126,18 +130,42 @@ def make_session() -> requests.Session:
     return s
 
 
-class EndOfLog(Exception):
-    """TextIt 404s past the last page of the httplog.
-
-    This is the NORMAL terminal condition for a full crawl, not a failure. The
-    log is finite (~1,599 pages at ~55k rows), and page N+1 past the end returns
-    404 rather than an empty page. Treating it as fatal (the original behavior)
-    crashed a 2,400-page backfill at page 1600 and DISCARDED every row collected
-    up to that point. Found 2026-07-11."""
+class PagingError(RuntimeError):
+    """A page after the first answered 404 while the first page still loads: TextIt
+    rejected a cursor taken from its own next link. The paging contract changed --
+    fail loud (reason parser_stale), never read it as the end of the log."""
 
 
-def get_page(session: requests.Session, page: int) -> str:
-    url = f"{BASE}{LOG_PATH}?page={page}"
+class ParserStale(RuntimeError):
+    """A list row did not carry what the pipeline keys on (a UUID v7 in the row's
+    link). Fail loud; never skip rows silently down to zero."""
+
+
+def page_url(after: str | None) -> str:
+    return f"{BASE}{LOG_PATH}" + (f"?after={after}" if after else "")
+
+
+def _login_or_404(session: requests.Session) -> bool:
+    """True if the FIRST page of the log is unreachable now (404 or login page)."""
+    r = session.get(page_url(None), timeout=45)
+    return r.status_code == 404 or "/accounts/login" in (r.url or "")
+
+
+def get_page(session: requests.Session, after: str | None = None) -> str:
+    """One page of the webhook log, newest first: the first page when `after` is
+    None, else the page after the row whose UUID is `after`.
+
+    404 MEANING (2026-12-02): signed out, the old /httplog/webhooks/ answered 404
+    (not the login page), and the old code read every 404 as the end of the log, so
+    a dead page ended the crawl with nothing scraped and nothing failed. Now:
+      - 404 on the FIRST page  -> CookieError (cookie_expired), loud.
+      - 404 on a later page    -> re-read the first page: unreachable too ->
+                                  CookieError (session died mid-crawl); reachable ->
+                                  PagingError (cursor rejected), loud.
+    The end of the log is a page with no next link, never a 404.
+    """
+    label = "first page" if after is None else f"page after {after}"
+    url = page_url(after)
     for _ in range(5):
         r = session.get(url, timeout=45)
         if r.status_code == 429:
@@ -145,90 +173,138 @@ def get_page(session: requests.Session, page: int) -> str:
             time.sleep(wait); continue
         if r.status_code in (401, 403):
             raise CookieError(
-                f"HTTP {r.status_code} on page {page} - session cookie is missing "
+                f"HTTP {r.status_code} on the {label} - session cookie is missing "
                 f"or expired. Re-capture the cookie into Secret Manager.")
         if r.status_code == 404:
-            raise EndOfLog(page)
+            if after is None or _login_or_404(session):
+                raise CookieError(
+                    f"HTTP 404 on the {label} of {LOG_PATH} - the session cookie "
+                    f"is missing or expired (signed out, TextIt answers 404 or the "
+                    f"login page). Re-capture the cookie into Secret Manager.")
+            raise PagingError(
+                f"HTTP 404 on the {label} while the first page still loads -- TextIt "
+                f"rejected a cursor taken from its own next link. The paging has "
+                f"changed; the parser is stale. Fix it before re-running.")
         r.raise_for_status()
 
         # THE 200-LOGIN-PAGE TRAP.
         #
-        # A dead/expired cookie does NOT get a 401/403 here. TextIt answers 200
-        # and returns the LOGIN PAGE HTML. Without this check, parse_rows() finds
-        # no table.list, returns zero rows, and the caller reads that as "nothing
-        # new -> success". So a logged-out session and a caught-up pipeline look
-        # IDENTICAL (both rows_scanned:0, status:success), and the ingest silently
-        # stops while the table goes stale under the ~3.85-day retention cliff.
-        # (Found in production 2026-07-14: /run returned success with 0 scanned
-        # while the table was 11h stale and the local freshness check was emailing
-        # failures.)
-        #
-        # A real httplog page ALWAYS contains <table class="list">. The login page
-        # never does -- it carries a password field and/or points at the login
-        # endpoint. If the log table is absent AND login markers are present, the
-        # cookie is dead: fail loud instead of returning an empty success.
+        # A dead/expired cookie does NOT get a 401/403 here. Signed out, TextIt
+        # redirects /flow/webhooks/ to /accounts/login/?next=... (read 2026-12-03),
+        # which requests follows to a 200 LOGIN PAGE. Without this check,
+        # parse_rows() finds no table.list, returns zero rows, and the caller reads
+        # that as "nothing new -> success". (Found in production 2026-07-14: /run
+        # returned success with 0 scanned while the table was 11h stale.)
         body_l = r.text.lower()
-        has_log_table = ('class="list"' in body_l) or ("class='list'" in body_l)
+        has_log_table = ('class="list' in body_l) or ("class='list" in body_l)
         looks_like_login = (
-            'name="password"' in body_l
+            "/accounts/login" in (r.url or "")
+            or 'name="password"' in body_l
             or 'type="password"' in body_l
             or "/users/login" in body_l
             or 'id="id_username"' in body_l
         )
-        if not has_log_table and looks_like_login:
+        if "/accounts/login" in (r.url or "") or (looks_like_login and not has_log_table):
             raise CookieError(
-                f"HTTP 200 on page {page} but TextIt returned the LOGIN PAGE, not "
+                f"HTTP 200 on the {label} but TextIt returned the LOGIN PAGE, not "
                 f"the webhook log -- the session cookie is expired or invalid. "
                 f"Re-capture it into Secret Manager (textit-session-cookie).")
 
         return r.text
-    raise RuntimeError(f"Repeated 429s on page {page}")
+    raise RuntimeError(f"Repeated 429s on the {label}")
 
 
 ELAPSED_RE = re.compile(r"([\d,]+)\s*ms")
-HTTPLOG_ID_RE = re.compile(r"/httplog/read/(\d+)/")
+LOG_UUID_RE = re.compile(r"/flow/webhooks/([0-9a-fA-F-]{36})/")
+
+# The row key. TextIt's new store keys each call by a UUID v7 (mailroom's event
+# UUID). httplog_id is kept for every consumer (API, watch, health reads, the
+# webhook_log <-> webhook_log_detail join) by deriving a positive INT64 from it:
+#     milliseconds << 15  |  rand_a (12 bits, sub-millisecond)  << 3  |  top 3 bits of rand_b
+# It rises with time like the UUID itself (same order as TextIt's list), and every
+# new id (~5.8e16 in 2026) sits far above every old integer id (max 134,796,071),
+# so MAX(httplog_id) stays the incremental watermark. Ids are NOT contiguous:
+# gap checks are by time (gap_hours), not by id.
+OLD_ID_MAX = 134_796_071
+
+
+def parse_log_uuid(value: str) -> uuid.UUID:
+    """A UUID v7 or ParserStale. Never a silent skip."""
+    try:
+        u = uuid.UUID(value)
+    except (ValueError, TypeError, AttributeError):
+        raise ParserStale(f"not a UUID: {value!r} -- the parser is stale")
+    if u.version != 7:
+        raise ParserStale(f"not a UUID v7 (version {u.version}): {value} -- the parser is stale")
+    return u
+
+
+def derive_httplog_id(log_uuid: str) -> int:
+    n = parse_log_uuid(log_uuid).int
+    ms = n >> 80
+    rand_a = (n >> 64) & 0xFFF
+    rand_b_top3 = (n >> 59) & 0x7      # the 3 bits after the 2 variant bits
+    return (ms << 15) | (rand_a << 3) | rand_b_top3
+
+
+def fired_at_from_uuid(log_uuid: str) -> datetime:
+    """Creation time of TextIt's log record (the UUID v7's milliseconds), UTC."""
+    ms = parse_log_uuid(log_uuid).int >> 80
+    return datetime.fromtimestamp(ms / 1000, tz=timezone.utc)
 
 
 def httplog_id_from_path(detail_path: str) -> int | None:
-    """'/httplog/read/121085568/' -> 121085568. TextIt's own row id; monotonic.
-    This is the PK / MERGE key for the whole pipeline."""
-    m = HTTPLOG_ID_RE.search(detail_path or "")
-    return int(m.group(1)) if m else None
+    """'/flow/webhooks/<uuid v7>/' -> derived httplog_id (see derive_httplog_id)."""
+    m = LOG_UUID_RE.search(detail_path or "")
+    return derive_httplog_id(m.group(1)) if m else None
 
 
-def parse_rows(html: str) -> tuple[list[dict], int | None]:
-    """Return (rows, total_count). total_count parsed from 'X - Y of Z' if present."""
+def next_after(soup) -> str | None:
+    """The page's own next-page cursor (div.paging-next a ?after=<uuid>), or None on
+    the last page (TextIt renders no link there)."""
+    nxt = soup.select_one("div.paging-next a[href]")
+    if nxt is None:
+        return None
+    vals = parse_qs(urlparse(nxt["href"]).query).get("after")
+    if not vals:
+        raise ParserStale(f"next link without an after= cursor: {nxt['href']!r} -- the parser is stale")
+    return str(parse_log_uuid(vals[0]))
+
+
+def parse_rows(html: str) -> tuple[list[dict], str | None]:
+    """Return (rows, next_after). next_after is None on the last page.
+
+    Layout (RapidPro templates/flows/flow_webhooks.html, 2026-12-02): table.list,
+    columns URL / Status / Elapsed / Flow / Time; the URL and Status cells link
+    /flow/webhooks/<uuid>/; the flow cell links /flow/editor/<uuid>/ (absent when
+    the flow is deleted); the URL text is cut at 128 characters, as in the old
+    log. Time is <temba-date value="ISO"> on TextIt's live page (the template in
+    RapidPro's source renders plain text; both handled). A row without a UUID v7
+    link raises ParserStale."""
     soup = BeautifulSoup(html, "html.parser")
-
-    total = None
-    rng = soup.find(class_="paging-range")
-    if rng:
-        m = re.search(r"of\s+([\d,]+)", rng.get_text())
-        if m:
-            total = int(m.group(1).replace(",", ""))
 
     rows = []
     table = soup.find("table", class_="list")
-    if not table:
-        return rows, total
-    body = table.find("tbody")
-    if not body:
-        return rows, total
+    body = table.find("tbody") if table else None
+    if body is None:
+        return rows, None
 
     for tr in body.find_all("tr"):
         tds = tr.find_all("td")
         if len(tds) < 5:
-            continue
+            continue  # the "No webhook calls yet" row
         # URL + detail link (col 0)
         url_a = tds[0].find("a")
         webhook_url = url_a.get_text(strip=True) if url_a else tds[0].get_text(strip=True)
         detail_href = url_a["href"] if (url_a and url_a.has_attr("href")) else ""
-        # Status (col 1) — '--' when timed out (no HTTP response)
+        m = LOG_UUID_RE.search(detail_href)
+        if not m:
+            raise ParserStale(f"row link {detail_href!r} carries no /flow/webhooks/<uuid>/ -- the parser is stale")
+        log_uuid = str(parse_log_uuid(m.group(1)))
+        # Status (col 1) -- '--' when there was no response
         status_txt = tds[1].get_text(strip=True)
-        status_code = None
-        if status_txt.isdigit():
-            status_code = int(status_txt)
-        # Elapsed (col 2)
+        status_code = int(status_txt) if status_txt.isdigit() else None
+        # Elapsed (col 2) -- '1,234ms' or '--'
         em = ELAPSED_RE.search(tds[2].get_text())
         elapsed_ms = int(em.group(1).replace(",", "")) if em else None
         # Flow name + editor uuid (col 3)
@@ -239,22 +315,35 @@ def parse_rows(html: str) -> tuple[list[dict], int | None]:
             fm = re.search(r"/flow/editor/([0-9a-f-]{36})/", flow_a["href"])
             if fm:
                 flow_uuid = fm.group(1)
-        # Time (col 4) — temba-date value attr is precise UTC ISO
+        # Time (col 4): TextIt's live page carries <temba-date value="<ISO, microseconds>">,
+        # the call's created_on (read 2026-12-03: it equals the UUID's milliseconds plus
+        # 0-1 ms on all 50 rows of a page). Use it; fall back to the UUID's milliseconds.
+        # A value far from the UUID time means the cell is not what it was: fail loud.
+        fired = fired_at_from_uuid(log_uuid)
         td = tds[4].find("temba-date")
-        ts_iso = td["value"] if (td and td.has_attr("value")) else tds[4].get_text(strip=True)
+        if td is not None and td.has_attr("value"):
+            try:
+                shown = parse_iso(td["value"])
+            except ValueError:
+                raise ParserStale(f"Time cell value {td['value']!r} is not ISO -- the parser is stale")
+            if abs((shown - fired).total_seconds()) > 60:
+                raise ParserStale(f"Time cell {td['value']} is not the time of call {log_uuid} -- the parser is stale")
+            fired = shown
 
         rows.append({
-            "time_utc": ts_iso,
+            "fired_at": fired,
+            "time_utc": fired.isoformat(),
             "status": status_txt,          # keep raw ('--' preserved)
-            "status_code": status_code,    # int or None (None == timeout/no-response)
+            "status_code": status_code,    # int or None (None == no response)
             "elapsed_ms": elapsed_ms,
             "webhook_url": webhook_url,
             "flow_name": flow_name,
             "flow_uuid": flow_uuid,
-            "detail_path": detail_href,    # /httplog/read/<id>/ for drill-in
-            "httplog_id": httplog_id_from_path(detail_href),
+            "detail_path": detail_href,    # /flow/webhooks/<uuid>/ for drill-in
+            "log_uuid": log_uuid,
+            "httplog_id": derive_httplog_id(log_uuid),
         })
-    return rows, total
+    return rows, next_after(soup)
 
 
 def is_failure(row: dict, status_class: str) -> bool:
@@ -318,6 +407,7 @@ def main():
     matches: list[dict] = []
     total_rows_scanned = 0
     total_reported = None
+    after = None
     page = 0
     stop = False
     cutoff_reached = False   # True once we page past the date cutoff (full coverage)
@@ -331,18 +421,8 @@ def main():
             if args.verbose:
                 print(f"Hit --max-pages {args.max_pages}; stopping.", file=sys.stderr)
             break
-        try:
-            html = get_page(session, page)
-        except EndOfLog:
-            # Reached the true end of TextIt's retained log. Everything available
-            # has been scraped; proceed to ingest what we have.
-            print(f"[paging] reached end of TextIt log at page {page} "
-                  f"({total_rows_scanned} rows scraped)", file=sys.stderr)
-            cutoff_reached = True
-            break
-        rows, total = parse_rows(html)
-        if total is not None:
-            total_reported = total
+        html = get_page(session, after)
+        rows, after = parse_rows(html)
         if not rows:
             cutoff_reached = True  # ran out of log => covered everything requested
             break
@@ -373,6 +453,12 @@ def main():
             oldest = rows[-1]["time_utc"] if rows else "?"
             print(f"page {page}: {len(rows)} rows [{oldest} .. {newest}], "
                   f"matches so far {len(matches)}", file=sys.stderr)
+        if after is None:
+            # The last page has no next link: the end of TextIt's retained log.
+            print(f"[paging] reached end of TextIt log at page {page} "
+                  f"({total_rows_scanned} rows scraped)", file=sys.stderr)
+            cutoff_reached = True
+            break
 
     # ---------------- BigQuery ingest mode ----------------
     if args.ingest:
@@ -386,6 +472,8 @@ def main():
                 continue
             ing_rows.append({
                 "httplog_id": hid,
+                "log_uuid": r["log_uuid"],
+                "detail_path": r["detail_path"],
                 "fired_at": rt,
                 "status_code": r["status_code"],
                 "elapsed_ms": r["elapsed_ms"],
@@ -417,7 +505,7 @@ def main():
     # ---------------- CSV mode (default) ----------------
     out = f"{args.prefix}.csv"
     fieldnames = ["time_utc", "status", "status_code", "elapsed_ms",
-                  "webhook_url", "flow_name", "flow_uuid", "detail_path"]
+                  "webhook_url", "flow_name", "flow_uuid", "detail_path", "log_uuid"]
     with open(out, "w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
         w.writeheader()

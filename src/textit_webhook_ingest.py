@@ -29,13 +29,19 @@ WHY DAILY IS A HARD REQUIREMENT (not a preference):
 
 IDEMPOTENCY:
     Both writes are MERGE ... ON httplog_id. Re-running over an overlapping
-    window is safe and produces no duplicates. httplog_id is TextIt's own row
-    id, parsed from /httplog/read/<id>/, and is monotonic.
+    window is safe and produces no duplicates. Through 2026-12-02 httplog_id was
+    TextIt's own integer row id (/httplog/read/<id>/). From then on TextIt keys
+    each call by a UUID v7 (/flow/webhooks/<uuid>/); httplog_id is derived from
+    it (textit_webhook_failures.derive_httplog_id) and the UUID itself is stored
+    in log_uuid. Two different UUIDs deriving the same id is checked and fails
+    loud (INTEGRITY FAILURE), never merged over each other.
 
 INCREMENTAL WATERMARK:
-    SELECT MAX(httplog_id) FROM webhook_log, then page the list newest-first
-    and stop on the first id <= watermark. First run (empty table) has no
-    watermark and pages to --max-pages.
+    SELECT MAX(httplog_id) FROM webhook_log; main.py pages the list newest-first
+    down to the watermark less a lookback (calls can reach TextIt's store a little
+    after their UUID time), or to the floor, and run_ingest skips rows already
+    stored in BOTH tables. Rows are fetched and committed OLDEST FIRST, so a run
+    killed mid-way leaves stored rows contiguous from the bottom up.
 
 BATCH LOAD, NOT STREAMING:
     Rows go via load_table_from_json into a temp table, then MERGE. The BQ
@@ -46,6 +52,7 @@ from __future__ import annotations
 
 import sys
 import time
+import uuid
 import datetime as dt
 from typing import Iterable
 
@@ -79,6 +86,10 @@ DETAIL_DELAY_SEC = 0.15
 # and a re-run simply resumes. Checkpointing converts a total loss into a partial
 # success.
 CHECKPOINT_EVERY = 500
+
+# Highest integer id from TextIt's old log (to 2026-12-02 20:00:32Z). Every id
+# derived from a UUID v7 is far above it (see textit_webhook_failures).
+OLD_ID_MAX = 134_796_071
 
 
 # ---------------------------------------------------------------------------
@@ -115,19 +126,38 @@ def get_watermark(client: bigquery.Client) -> int | None:
     return int(row.hw) if row.hw is not None else None
 
 
-def get_stored_ids(client: bigquery.Client, lo: int, hi: int) -> set[int]:
+def get_stored(client: bigquery.Client, lo: int, hi: int) -> dict[int, str | None]:
     """
-    httplog_ids already stored, within [lo, hi].
+    {httplog_id: log_uuid} for rows already stored within [lo, hi] -- stored means
+    in BOTH webhook_log and webhook_log_detail.
 
-    Backfill uses this to SKIP THE DETAIL FETCH for rows it already has, while
-    still paging PAST them into older history. This is the crucial difference
-    from incremental mode: incremental STOPS at a stored row; backfill STEPS OVER it.
+    Both modes use this to SKIP THE DETAIL FETCH for rows already held, while
+    still paging PAST them. A row in webhook_log without its detail (a run killed
+    between the two MERGEs -- 721 such rows on 2026-11-16) is NOT stored: it is
+    fetched again and both MERGEs repair it. The log_uuid lets run_ingest refuse
+    a derived-id collision instead of merging one call over another.
     """
+    # Ids derived from a UUID carry its milliseconds (id >> 15), and fired_at is
+    # never before them, so a fired_at bound prunes both tables' date partitions to
+    # the scraped window instead of reading every day held.
+    prune = ""
+    if int(lo) > OLD_ID_MAX:
+        prune = (f"AND fired_at >= TIMESTAMP_SUB(TIMESTAMP_MILLIS({int(lo) >> 15}), "
+                 f"INTERVAL 1 DAY)")
     sql = f"""
-    SELECT httplog_id FROM `{T_LOG}`
-    WHERE httplog_id BETWEEN {int(lo)} AND {int(hi)}
+    SELECT l.httplog_id, l.log_uuid
+    FROM `{T_LOG}` l
+    JOIN (SELECT DISTINCT httplog_id FROM `{T_DETAIL}`
+          WHERE httplog_id BETWEEN {int(lo)} AND {int(hi)} {prune}) d
+      USING (httplog_id)
+    WHERE l.httplog_id BETWEEN {int(lo)} AND {int(hi)} {prune}
     """
-    return {int(r.httplog_id) for r in client.query(sql).result()}
+    return {int(r.httplog_id): r.log_uuid for r in client.query(sql).result()}
+
+
+def get_stored_ids(client: bigquery.Client, lo: int, hi: int) -> set[int]:
+    """httplog_ids stored in both tables within [lo, hi] (see get_stored)."""
+    return set(get_stored(client, lo, hi))
 
 
 def merge_rows(
@@ -165,6 +195,11 @@ def merge_rows(
     # construction. Keep last occurrence (later page = same row, no loss).
     seen: dict[int, dict] = {}
     for r in rows:
+        prev = seen.get(r["httplog_id"])
+        if prev is not None and prev.get("log_uuid") != r.get("log_uuid"):
+            raise IngestAborted(
+                f"INTEGRITY FAILURE: httplog_id {r['httplog_id']} derived from two "
+                f"different calls ({prev.get('log_uuid')} and {r.get('log_uuid')})")
         seen[r["httplog_id"]] = r
     if len(seen) != len(rows):
         print(f"  [dedupe] source batch had {len(rows)} rows, "
@@ -172,7 +207,10 @@ def merge_rows(
               f"duplicate(s) from live-list page drift")
     rows = list(seen.values())
 
-    tmp_id = f"{PROJECT}.{DATASET}._tmp_{target.split('.')[-1]}_{int(time.time())}"
+    # Unique per call: two runs flushing in the same second collided on
+    # _tmp_<table>_<epoch seconds> (409 Already Exists, 2026-11-16).
+    tmp_id = (f"{PROJECT}.{DATASET}._tmp_{target.split('.')[-1]}_"
+              f"{int(time.time())}_{uuid.uuid4().hex[:12]}")
     tmp = bigquery.Table(tmp_id, schema=schema)
     tmp.expires = dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=1)
     client.create_table(tmp)
@@ -218,6 +256,7 @@ LOG_SCHEMA = [
     bigquery.SchemaField("flow_name", "STRING"),
     bigquery.SchemaField("flow_uuid", "STRING"),
     bigquery.SchemaField("ingested_at", "TIMESTAMP", mode="REQUIRED"),
+    bigquery.SchemaField("log_uuid", "STRING"),
 ]
 
 DETAIL_SCHEMA = [
@@ -232,18 +271,19 @@ DETAIL_SCHEMA = [
     bigquery.SchemaField("response_headers", "STRING"),
     bigquery.SchemaField("response_body", "STRING"),
     bigquery.SchemaField("detail_fetched_at", "TIMESTAMP", mode="REQUIRED"),
+    bigquery.SchemaField("log_uuid", "STRING"),
 ]
 
 # Do not overwrite ingested_at / detail_fetched_at on re-ingest of the same row —
 # they record when we FIRST captured it.
 LOG_UPDATE_COLS = [
     "fired_at", "status_code", "is_failure", "elapsed_ms",
-    "webhook_url", "flow_name", "flow_uuid",
+    "webhook_url", "flow_name", "flow_uuid", "log_uuid",
 ]
 DETAIL_UPDATE_COLS = [
     "fired_at", "request_method", "request_path", "request_host",
     "request_headers", "request_body",
-    "response_status_line", "response_headers", "response_body",
+    "response_status_line", "response_headers", "response_body", "log_uuid",
 ]
 
 
@@ -262,10 +302,12 @@ def run_ingest(
     """
     TWO MODES. The distinction is the whole ballgame.
 
-    INCREMENTAL (default, daily):
-        Walk the newest-first list and STOP at the first id <= MAX(httplog_id).
-        Everything above the watermark is new; everything below is already stored.
-        Correct and cheap for the daily run.
+    INCREMENTAL (default, hourly):
+        main.py walks the newest-first list and STOPS a little below
+        MAX(httplog_id) (the lookback) or at the floor. Rows in that window that
+        are already stored are skipped here; the rest are new. Correct and cheap
+        for the hourly run, and it picks up calls that reached TextIt's store
+        after a newer one had already been ingested.
 
     BACKFILL (--backfill):
         The watermark is a CEILING, not a floor. Incremental mode stops at the
@@ -289,31 +331,28 @@ def run_ingest(
         print("[ingest] scraper returned no rows — nothing to do")
         return
 
-    if backfill:
-        ids = [r["httplog_id"] for r in list_rows]
-        lo, hi = min(ids), max(ids)
-        stored = get_stored_ids(client, lo, hi)
-        new_rows = [r for r in list_rows if r["httplog_id"] not in stored]
-        # Oldest first. TextIt deletes the log from its oldest end, so after an
-        # outage the rows nearest to being deleted are fetched before the newer
-        # ones, which stay at the source for days. Each row is committed with its
-        # own detail, so the order changes nothing else.
-        new_rows.sort(key=lambda r: r["httplog_id"])
-        print(f"[backfill] scraped {len(list_rows)} rows spanning {lo}..{hi}")
-        print(f"[backfill] {len(stored)} already stored (skipping detail fetch)")
-        print(f"[backfill] {len(new_rows)} to fetch")
-    else:
-        watermark = get_watermark(client)
-        if watermark is None:
-            print("[watermark] table empty — first run; ingesting everything available")
-            new_rows = list(list_rows)
-        else:
-            print(f"[watermark] highest stored httplog_id = {watermark}")
-            new_rows = []
-            for r in list_rows:
-                if r["httplog_id"] <= watermark:
-                    break  # newest-first: everything past here is already stored
-                new_rows.append(r)
+    # Both modes skip rows already stored in both tables. main.py decides how far
+    # down the list was paged: incremental to the watermark (less a lookback) or
+    # the floor, backfill to max_pages or the floor.
+    ids = [r["httplog_id"] for r in list_rows]
+    lo, hi = min(ids), max(ids)
+    stored = get_stored(client, lo, hi)
+    for r in list_rows:
+        held = stored.get(r["httplog_id"], r.get("log_uuid"))
+        if held is not None and r.get("log_uuid") is not None and held != r["log_uuid"]:
+            die(f"INTEGRITY FAILURE: httplog_id {r['httplog_id']} is stored for call "
+                f"{held} but derives from call {r['log_uuid']} too. Nothing more written.")
+    new_rows = [r for r in list_rows if r["httplog_id"] not in stored]
+    # Oldest first, in both modes. TextIt deletes the log from its oldest end, so
+    # after an outage the rows nearest to being deleted are fetched first; and a
+    # run killed mid-way (the 3,600 s limit) leaves what it committed contiguous
+    # from the bottom, so the next incremental run pages down to it and carries on
+    # with no interior hole. Each row is committed with its own detail.
+    new_rows.sort(key=lambda r: r["httplog_id"])
+    tag = "backfill" if backfill else "incremental"
+    print(f"[{tag}] scraped {len(list_rows)} rows spanning {lo}..{hi}")
+    print(f"[{tag}] {len(stored)} already stored (skipping detail fetch)")
+    print(f"[{tag}] {len(new_rows)} to fetch")
 
     if not new_rows:
         print("[ingest] no new rows — nothing to do")
@@ -350,6 +389,7 @@ def run_ingest(
         sc = r.get("status_code")
         log_batch.append({
             "httplog_id": hid,
+            "log_uuid": r.get("log_uuid"),
             "fired_at": r["fired_at"].isoformat(),
             "status_code": sc,
             "is_failure": (sc is None) or not (200 <= sc <= 299),  # NULL = timeout = failure
@@ -361,7 +401,8 @@ def run_ingest(
         })
 
         try:
-            resp = session.get(f"{base_url}/httplog/read/{hid}/", timeout=30)
+            # The row's own link (/flow/webhooks/<uuid>/), never a built address.
+            resp = session.get(f"{base_url}{r['detail_path']}", timeout=30)
             resp.raise_for_status()
             d = parse_detail(resp.text, hid)
         except DetailParseError as exc:
@@ -388,6 +429,7 @@ def run_ingest(
             continue
 
         d["fired_at"] = r["fired_at"].isoformat()
+        d["log_uuid"] = r.get("log_uuid")
         d["detail_fetched_at"] = now.isoformat()
         detail_batch.append(d)
 

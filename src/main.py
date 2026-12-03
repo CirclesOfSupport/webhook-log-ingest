@@ -5,7 +5,8 @@ import traceback
 
 from flask import Flask, request, jsonify
 
-from textit_webhook_failures import make_session, get_page, parse_rows, row_time, EndOfLog, CookieError, BASE
+from textit_webhook_failures import (make_session, get_page, parse_rows, parse_iso,
+                                     CookieError, PagingError, OLD_ID_MAX, BASE)
 from textit_webhook_ingest import run_ingest, get_watermark, bq_client
 
 app = Flask(__name__)
@@ -38,6 +39,19 @@ MAX_PAGES = int(os.environ.get("MAX_PAGES", "120"))
 # hour is a few hundred rows (~a dozen pages), nowhere near this.
 INCREMENTAL_CEILING = int(os.environ.get("INCREMENTAL_CEILING", "1500"))
 
+# The floor: nothing fired at or before it is ingested. TextIt moved its webhook
+# log to a new store on 2026-12-02; the old log's last stored row fired at
+# 2026-12-02T20:00:32.208601Z. If the new store also holds calls from before that,
+# they are already in the table under their old integer ids, so they are neither
+# paged past nor written. Paging stops at the first page that reaches the floor.
+FIRED_AT_FLOOR = parse_iso(os.environ.get("FIRED_AT_FLOOR", "2026-12-02T20:00:32.208601Z"))
+
+# Lookback below the watermark, in minutes. A call's id comes from its UUID time,
+# but TextIt writes it to its store a moment later (after the flow step commits;
+# longer on a retry), so a call can appear below a newer one already ingested.
+# Incremental pages this far below MAX(httplog_id) and skips what is stored.
+LOOKBACK_MINUTES = int(os.environ.get("LOOKBACK_MINUTES", "30"))
+
 
 def emit_failure(reason: str, detail: str) -> None:
     """
@@ -65,7 +79,8 @@ def classify(text: str) -> str:
             or "session cookie is EMPTY" in t
             or "HTTP 403" in t or "HTTP 401" in t):
         return "cookie_expired"
-    if "parsed ZERO usable" in t or "DetailParseError" in t or "parser is stale" in t:
+    if ("parsed ZERO usable" in t or "DetailParseError" in t or "parser is stale" in t
+            or "ParserStale" in t or "PagingError" in t):
         return "parser_stale"
     if "INTEGRITY FAILURE" in t:
         return "integrity"
@@ -147,40 +162,42 @@ def run():
             try:
                 watermark = get_watermark(bq_client())
             except Exception:
-                watermark = None  # empty table / first run -> page to ceiling
+                watermark = None  # empty table / first run -> page to floor or ceiling
         else:
             watermark = None
+        # Where incremental may stop: the watermark less the lookback. Ids derived
+        # from UUIDs carry milliseconds << 15. An old integer watermark (before the
+        # move) is below every new id, so the floor is what stops the first runs.
+        if watermark is not None and watermark > OLD_ID_MAX:
+            stop_id = watermark - ((LOOKBACK_MINUTES * 60_000) << 15)
+        else:
+            stop_id = watermark
 
         # Page newest-first, collecting every fire (success + failure).
         # webhook_log is the volume/success-rate record, not just a failure log.
         matches = []
         scanned = 0
         page = 0
+        after = None
+        cursors = set()
+        reached_floor = False
+        end_of_log = False
         while page < max_pages:
             page += 1
-            try:
-                html = get_page(session, page)
-            except EndOfLog:
-                # 404 past the last page is the NORMAL end of the log (~1,600
-                # pages), not an error.
-                break
-            rows, _total = parse_rows(html)
-            if rows and not backfill and watermark is not None:
-                # Reached stored data? Then this scrape is contiguous to the
-                # watermark and we can stop after including this page.
-                if min(r.get("httplog_id") or 0 for r in rows) <= watermark:
-                    reached_watermark = True
+            # 404 on the first page -> CookieError; on a later page -> CookieError or
+            # PagingError (get_page). Never read as the end of the log.
+            html = get_page(session, after)
+            rows, after = parse_rows(html)  # ParserStale on a row without a UUID v7
             if not rows:
                 # PAGE-1 ZERO-ROWS IS SUSPICIOUS, not a quiet day.
                 #
-                # get_page already catches the recognizable login page (200 +
-                # password field). This catches the residual case: a 200 that is
-                # neither the log table nor a page we recognize as login -- a
-                # generic redirect, an error shell, a reskin. An active pipeline
-                # ALWAYS has recent fires, so zero parseable rows on the very
-                # first page means we are not looking at the real log. Fail loud
-                # rather than returning an empty success and letting the table go
-                # stale. Page 2+ returning empty is the normal end of new rows.
+                # get_page already catches 404s and the recognizable login page.
+                # This catches the residual case: a 200 that is neither the log
+                # table nor a page we recognize as login -- a generic redirect, an
+                # error shell, a reskin. An active pipeline ALWAYS has recent
+                # fires, so zero parseable rows on the very first page means we are
+                # not looking at the real log. Fail loud rather than returning an
+                # empty success and letting the table go stale.
                 if page == 1:
                     msg = ("page 1 returned zero parseable rows -- not the webhook "
                            "log (bad cookie, redirect, or changed HTML). Refusing "
@@ -190,20 +207,31 @@ def run():
                                     "message": msg}), 500
                 break
             scanned += len(rows)
-            matches.extend(rows)
-            if reached_watermark:
+            if any(r["fired_at"] <= FIRED_AT_FLOOR for r in rows):
+                reached_floor = True
+            matches.extend(r for r in rows if r["fired_at"] > FIRED_AT_FLOOR)
+            if stop_id is not None and min(r["httplog_id"] for r in rows) <= stop_id:
+                # Reached stored data (less the lookback): this scrape is
+                # contiguous to the watermark; stop after including this page.
+                reached_watermark = True
+            if reached_watermark or reached_floor:
                 break
+            if after is None:
+                end_of_log = True   # the last page has no next link
+                break
+            if after in cursors:
+                raise PagingError(f"next cursor {after} repeated on page {page} -- "
+                                  f"the paging has changed; the parser is stale")
+            cursors.add(after)
 
-        # Build the ingest rows. Drop only rows missing an id or a timestamp.
+        # Build the ingest rows.
         ing_rows = []
         for r in matches:
-            hid = r.get("httplog_id")
-            rt = row_time(r)
-            if hid is None or rt is None:
-                continue
             ing_rows.append({
-                "httplog_id": hid,
-                "fired_at": rt,
+                "httplog_id": r["httplog_id"],
+                "log_uuid": r["log_uuid"],
+                "detail_path": r["detail_path"],
+                "fired_at": r["fired_at"],
                 "status_code": r["status_code"],
                 "elapsed_ms": r["elapsed_ms"],
                 "webhook_url": r["webhook_url"],
@@ -211,11 +239,22 @@ def run():
                 "flow_uuid": r["flow_uuid"],
             })
 
+        # The log ran out before reaching stored data or the floor: TextIt no
+        # longer holds the calls between them (it keeps 7 days). Loss already
+        # happened; say so where the logs are read.
+        if end_of_log and not reached_watermark and not reached_floor:
+            logger.warning(json.dumps({
+                "event": "log_start_above_stored",
+                "detail": (f"reached the end of TextIt's log after {page} pages without "
+                           f"reaching the watermark ({watermark}) or the floor"),
+                "severity": "WARNING",
+            }))
+
         # STRUCTURAL SELF-CHECK. The scraper has no API contract; a TextIt reskin
         # yields zero parseable rows. Writing zero rows into a table people trust
         # is WORSE than failing -- under TextIt's ~3.85-day retention a silent gap
         # noticed days later is unrecoverable. So a stale parser fails loud.
-        if scanned > 0 and not ing_rows:
+        if scanned > 0 and not ing_rows and not reached_floor and not reached_watermark:
             msg = f"scraped {scanned} rows but parsed ZERO usable -- TextIt HTML likely changed"
             emit_failure("parser_stale", msg)
             return jsonify({"status": "error", "reason": "parser_stale", "message": msg}), 500
@@ -224,11 +263,11 @@ def run():
         # a large backlog remains. This is SAFE (contiguous trailing edge, resumes
         # next run) but worth surfacing so a persistent backlog is visible.
         if (not backfill) and watermark is not None and not reached_watermark \
-                and page >= max_pages:
+                and not reached_floor and not end_of_log and page >= max_pages:
             logger.warning(json.dumps({
                 "event": "incremental_ceiling_hit",
                 "detail": (f"paged {page} pages without reaching watermark "
-                           f"{watermark}; backlog remains, will continue next run"),
+                           f"{watermark} or the floor; backlog remains, will continue next run"),
                 "severity": "WARNING",
             }))
 
